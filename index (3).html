@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>FX Ticker + Converter (for iframe)</title>
+  <style>
+    :root { --bg:#ffffff; --accent:#ff4b4b; --muted:#666; --dur:40s; }
+    body{margin:0;font-family:Inter,system-ui,Arial; background:var(--bg); color:#111;}
+    .fx-wrap{display:flex;align-items:center;gap:8px;padding:6px 10px;border-radius:6px;border:1px solid #eee;box-sizing:border-box;}
+    /* ticker */
+    .fx-ticker {flex:1; overflow:hidden; height:30px; display:flex; align-items:center;}
+    .fx-track{display:flex; white-space:nowrap; gap:10px; will-change:transform;}
+    .fx-item{min-width:140px;padding:4px 8px;border-radius:6px;background:#fafafa;border:1px solid #f0f0f0;font-weight:600;display:flex;align-items:center;gap:8px;}
+    .fx-rate{margin-left:auto;font-weight:700;}
+    .fx-track.animated{animation:fx-scroll var(--dur) linear infinite;}
+    @keyframes fx-scroll{0%{transform:translateX(0);}100%{transform:translateX(-50%);}}
+
+    /* calculator compact */
+    .fx-calc{width:240px;display:flex;flex-direction:column;gap:6px}
+    .fx-row{display:flex;gap:6px;align-items:center}
+    select,input[type=number]{padding:6px;border:1px solid #dcdcdc;border-radius:6px;font-size:13px}
+    button{background:var(--accent);border:none;color:#fff;padding:7px 10px;border-radius:6px;cursor:pointer;font-weight:700}
+    .result{font-size:13px;min-height:18px}
+    .meta{font-size:11px;color:var(--muted);display:flex;justify-content:space-between;gap:6px}
+
+    /* responsive */
+    @media (max-width:760px){
+      .fx-wrap{flex-direction:column;align-items:stretch;padding:6px;}
+      .fx-calc{width:100%}
+    }
+  </style>
+</head>
+<body>
+  <div class="fx-wrap" id="fx-root">
+    <div class="fx-ticker" aria-hidden="false">
+      <div id="fx-track" class="fx-track" role="list" aria-label="Live exchange rates"></div>
+    </div>
+
+    <div class="fx-calc" aria-label="Currency converter">
+      <div class="fx-row">
+        <select id="fx-currency"></select>
+        <input id="fx-amount" type="number" min="0" step="any" value="1" />
+      </div>
+
+      <div class="fx-row" style="justify-content:space-between">
+        <div>
+          <label style="font-size:12px"><input type="radio" name="dir" value="toNGN" checked/> → NGN</label>
+          <label style="font-size:12px;margin-left:8px"><input type="radio" name="dir" value="fromNGN"/> NGN →</label>
+        </div>
+        <button id="fx-go">Convert</button>
+      </div>
+
+      <div id="fx-result" class="result">Enter value and press Convert</div>
+      <div class="meta">
+        <div id="fx-last" style="white-space:nowrap">Loading…</div>
+        <div id="fx-loaded" style="white-space:nowrap">Page load: --:--:--</div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+  (function(){
+    // --- config (edit currencies if you want) ---
+    const CURRENCIES = [
+      'USD','EUR','GBP','CAD','AUD','CHF','JPY','CNY','SGD','HKD',
+      'NOK','SEK','NZD','AED','SAR','ZAR','INR','BRL','TRY','MXN'
+    ];
+
+    // Primary & fallback endpoints (return 1 NGN = X currency)
+    const PRIMARY = 'https://api.exchangerate.host/latest?base=NGN';
+    const FALLBACK = 'https://api.frankfurter.app/latest?from=NGN';
+
+    // DOM
+    const track = document.getElementById('fx-track');
+    const sel = document.getElementById('fx-currency');
+    const amt = document.getElementById('fx-amount');
+    const btn = document.getElementById('fx-go');
+    const res = document.getElementById('fx-result');
+    const last = document.getElementById('fx-last');
+    const loaded = document.getElementById('fx-loaded');
+
+    // internal
+    let ngnPer = {}; // e.g. ngnPer['USD'] = 770.12 (1 USD = 770.12 NGN)
+    const pageLoadTime = new Date();
+    loaded.textContent = 'Page load: ' + pageLoadTime.toLocaleTimeString();
+
+    // populate currency select
+    CURRENCIES.forEach(c=>{
+      const o=document.createElement('option'); o.value=c; o.textContent=c; sel.appendChild(o);
+    });
+
+    function fmtNGN(v){
+      try{ return new Intl.NumberFormat('en-NG',{style:'currency',currency:'NGN',maximumFractionDigits:2}).format(v); }
+      catch(e){ return 'N'+Number(v).toFixed(2); }
+    }
+    function fmtNum(v){
+      return Number(v).toLocaleString(undefined,{maximumFractionDigits:2});
+    }
+
+    // fetch rates with fallback
+    async function fetchRates(){
+      last.textContent = 'Loading rates...';
+      let ok = false;
+      try{ await load(PRIMARY); ok = true; }
+      catch(e){ console.warn('primary failed', e); }
+      if(!ok){
+        try{ await load(FALLBACK); ok = true; }
+        catch(e){ console.warn('fallback failed', e); }
+      }
+      if(!ok){
+        // final fallback: static sample rates so widget isn't empty (these are not live)
+        const sample = {USD:1370, EUR:1500, GBP:1750, JPY:9.5, CNY:190}; 
+        ngnPer = {}; CURRENCIES.forEach(c=> ngnPer[c] = sample[c] || null);
+        buildTicker();
+        last.textContent = 'Rates unavailable (showing sample numbers)';
+      }
+    }
+
+    // load function (handles both API formats)
+    async function load(url){
+      const r = await fetch(url, {cache:'no-store'});
+      if(!r.ok) throw new Error('bad http ' + r.status);
+      const json = await r.json();
+      // both returned objects use json.rates with keys = currency and values = X where 1 NGN = X (for the URLs we used)
+      const rates = json.rates || {};
+      ngnPer = {};
+      CURRENCIES.forEach(c=>{
+        const v = rates[c];
+        if(v && v > 0) ngnPer[c] = 1 / v; // invert: 1 foreign = ? NGN
+        else ngnPer[c] = null;
+      });
+      const t = new Date();
+      last.textContent = 'Refreshed: ' + t.toLocaleTimeString();
+      buildTicker();
+    }
+
+    // build + animate ticker
+    function buildTicker(){
+      const html = CURRENCIES.map(c=>{
+        const rate = ngnPer[c] ? fmtNGN(ngnPer[c]) : 'N/A';
+        return `<div class="fx-item" role="listitem" title="1 ${c} = ${rate}">${c} <div style="margin-left:6px" class="fx-rate">1 ${c} = ${rate}</div></div>`;
+      }).join('');
+      track.innerHTML = html + html; // duplicate content for infinite scroll
+      // set animation duration proportional to items (tweak multiplier if needed)
+      const sec = Math.max(16, CURRENCIES.length * 2);
+      document.documentElement.style.setProperty('--dur', sec + 's');
+      // restart animation
+      track.classList.remove('animated');
+      void track.offsetWidth;
+      track.classList.add('animated');
+    }
+
+    // calculator
+    function convert(){
+      const value = parseFloat(amt.value);
+      if(Number.isNaN(value)){ res.textContent = 'Enter a valid number'; return; }
+      const code = sel.value;
+      const rate = ngnPer[code];
+      if(!rate){ res.textContent = 'Rate not available'; return; }
+      const dir = document.querySelector('input[name="dir"]:checked').value;
+      if(dir === 'toNGN'){
+        res.textContent = `${fmtNum(value)} ${code} ≈ ${fmtNGN(value * rate)}`;
+      } else {
+        res.textContent = `${fmtNGN(value)} ≈ ${fmtNum(value / rate)} ${code}`;
+      }
+    }
+
+    btn.addEventListener('click', convert);
+    amt.addEventListener('keydown', (e)=>{ if(e.key === 'Enter') convert(); });
+
+    // initial fetch + periodic refresh
+    fetchRates();
+    setInterval(fetchRates, 5 * 60 * 1000); // 5 minutes
+  })();
+  </script>
+</body>
+</html>
